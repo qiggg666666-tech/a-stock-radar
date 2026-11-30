@@ -1,0 +1,643 @@
+# -*- coding: utf-8 -*-
+"""
+sector_score.py  板块信号打分 (行业板块, 可选概念板块)
+
+每个交易日盘后: 对每个板块按 趋势 / 动量 / 量能 / 位置 四类共 13 项条件打 0-100 分,
+对比前一交易日分数变化, 附大盘环境, 推送 Server酱。
+数据源: 同花顺(THS)优先, 失败自动切东方财富(EM); 沪深300 作大盘参照。
+
+环境变量:
+  SENDKEY          Server酱 SendKey
+  FORCE=1          非交易日也运行(测试用)
+  INCLUDE_CONCEPT=1  同时给概念板块打分(默认只做行业板块)
+  MAX_CONCEPT      概念板块最多处理多少个(默认 200)
+  TOP_N            推送榜单长度(默认 15)
+  WATCH            关注板块关键词, 逗号分隔(默认 证券,券商)
+  SOURCE           auto / ths / em (默认 auto)
+  WORKERS          并发数(默认 3, 太大容易被限流)
+  CYCLE_TH         判定一轮涨/跌波段的反转幅度(默认 0.10 即 10%)
+  ROT_DAYS         轮动时间线只看多少个交易日内启动的板块(默认 60)
+  ROT_N            轮动时间线最多列几个(默认 15)
+  LEADLAG_MIN      领先/跟随关系的最低周收益相关系数(默认 0.25)
+
+说明: 分数是技术面信号的汇总, 不是买入建议。
+"""
+import os
+import sys
+import time
+import datetime as dt
+from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pandas as pd
+import akshare as ak
+import requests
+
+SENDKEY = os.getenv("SENDKEY", "")
+FORCE = os.getenv("FORCE", "0") == "1"
+INCLUDE_CONCEPT = os.getenv("INCLUDE_CONCEPT", "0") == "1"
+MAX_CONCEPT = int(os.getenv("MAX_CONCEPT", "200") or 200)
+TOP_N = int(os.getenv("TOP_N", "15") or 15)
+WATCH = [w.strip() for w in os.getenv("WATCH", "证券,券商").split(",") if w.strip()]
+SOURCE = os.getenv("SOURCE", "auto").lower()
+WORKERS = int(os.getenv("WORKERS", "3") or 3)
+CYCLE_TH = float(os.getenv("CYCLE_TH", "0.10") or 0.10)
+ROT_DAYS = int(os.getenv("ROT_DAYS", "60") or 60)
+ROT_N = int(os.getenv("ROT_N", "15") or 15)
+LEADLAG_MIN = float(os.getenv("LEADLAG_MIN", "0.25") or 0.25)
+OUT_DIR = "output"
+
+TODAY = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date()
+START = (TODAY - dt.timedelta(days=1100)).strftime("%Y%m%d")  # 约3年, 周期统计需要较长历史
+END = TODAY.strftime("%Y%m%d")
+
+SRC_NAME = {"ths": "同花顺", "em": "东方财富"}
+
+
+# ------------------------------------------------------------ 工具 ----
+_WARNED = {}
+
+
+def warn(tag: str, msg: str, limit: int = 3):
+    c = _WARNED.get(tag, 0) + 1
+    _WARNED[tag] = c
+    if c <= limit:
+        print(f"[warn] {tag}: {msg}")
+
+
+def pick_fn(*names):
+    """按顺序找第一个存在的 akshare 函数(兼容改名), 都没有返回 None"""
+    for n in names:
+        fn = getattr(ak, n, None)
+        if fn is not None:
+            return fn
+    return None
+
+
+def call(fn, *args, n=2, **kw):
+    """调用接口; 被限流立刻放弃(不原地干等), 交给上层换数据源"""
+    name = getattr(fn, "__name__", str(fn))
+    for _ in range(n):
+        try:
+            r = fn(*args, **kw)
+            if r is not None and len(r) > 0:
+                return r
+            warn(name + ":empty", "返回空数据")
+        except Exception as e:
+            warn(name, f"{type(e).__name__}: {str(e)[:160]}")
+            if "RateLimit" in type(e).__name__ or "限流" in str(e):
+                return None
+        time.sleep(1)
+    return None
+
+
+def push(title: str, text: str):
+    if not SENDKEY:
+        print("未设置 SENDKEY, 跳过推送")
+        return
+    try:
+        r = requests.post(
+            f"https://sctapi.ftqq.com/{SENDKEY}.send",
+            data={"title": title[:90], "desp": text}, timeout=15,
+        )
+        print("Server酱返回:", r.status_code, r.text[:200])
+    except Exception as e:
+        print("推送失败:", e)
+
+
+def is_trade_day(d: dt.date) -> bool:
+    for name in ("calendar_trade_date_hist_sina", "tool_trade_date_hist_sina"):
+        fn = pick_fn(name)
+        if fn is None:
+            continue
+        try:
+            cal = fn()
+            col = "trade_date" if "trade_date" in cal.columns else cal.columns[0]
+            return d in set(pd.to_datetime(cal[col]).dt.date)
+        except Exception as e:
+            warn("trade_cal", f"{type(e).__name__}: {str(e)[:120]}")
+    return d.weekday() < 5
+
+
+# ------------------------------------------------------------ 数据 ----
+_COLMAP = {
+    "日期": "date", "date": "date", "时间": "date",
+    "收盘价": "close", "收盘": "close", "close": "close",
+    "成交量": "vol", "volume": "vol",
+    "成交额": "amt", "amount": "amt",
+}
+
+
+def norm_hist(df):
+    """统一列名为 date/close/vol/amt, 按日期升序"""
+    if df is None or len(df) == 0:
+        return None
+    out = {}
+    for col in df.columns:
+        key = _COLMAP.get(str(col).strip())
+        if key and key not in out:
+            out[key] = df[col]
+    if "date" not in out or "close" not in out:
+        return None
+    o = pd.DataFrame(out)
+    o["date"] = pd.to_datetime(o["date"]).dt.date
+    for k in ("close", "vol", "amt"):
+        if k in o.columns:
+            o[k] = pd.to_numeric(o[k], errors="coerce")
+    o = o.dropna(subset=["close"]).sort_values("date").drop_duplicates("date")
+    o = o[o["date"] <= TODAY].reset_index(drop=True)
+    return o if len(o) >= 30 else None
+
+
+def names_from(df) -> list:
+    if df is None or len(df) == 0:
+        return []
+    for col in ("name", "板块名称", "概念名称", "板块", "名称"):
+        if col in df.columns:
+            return df[col].astype(str).tolist()
+    return df.iloc[:, 0].astype(str).tolist()
+
+
+def list_names(src: str, kind: str) -> list:
+    if src == "ths":
+        fn = pick_fn("stock_board_industry_name_ths" if kind == "行业" else "stock_board_concept_name_ths")
+    else:
+        fn = pick_fn("stock_board_industry_name_em" if kind == "行业" else "stock_board_concept_name_em")
+    return names_from(call(fn)) if fn else []
+
+
+def fetch_hist(src: str, kind: str, name: str):
+    df = None
+    if src == "ths":
+        fn = pick_fn("stock_board_industry_index_ths" if kind == "行业" else "stock_board_concept_index_ths")
+        if fn:
+            df = call(fn, symbol=name, start_date=START, end_date=END)
+    else:
+        if kind == "行业":
+            fn = pick_fn("stock_board_industry_hist_em")
+            if fn:
+                df = call(fn, symbol=name, start_date=START, end_date=END, period="日k", adjust="")
+        else:
+            fn = pick_fn("stock_board_concept_hist_em")
+            if fn:
+                df = call(fn, symbol=name, period="daily", start_date=START, end_date=END, adjust="")
+    return norm_hist(df)
+
+
+def choose_source():
+    """依次探测数据源, 返回 (源, 行业板块名列表); 都不可用返回 (None, [])"""
+    order = ["ths", "em"] if SOURCE == "auto" else [SOURCE]
+    for src in order:
+        names = list_names(src, "行业")
+        if not names:
+            print(f"[warn] {SRC_NAME.get(src, src)} 板块列表获取失败")
+            continue
+        for n in names[:3]:
+            if fetch_hist(src, "行业", n) is not None:
+                print(f"数据源: {SRC_NAME.get(src, src)}, 行业板块 {len(names)} 个")
+                return src, names
+        print(f"[warn] {SRC_NAME.get(src, src)} 历史行情探测失败")
+    return None, []
+
+
+def fetch_market():
+    """沪深300 日线(新浪优先, 东财备用)"""
+    for fname in ("stock_zh_index_daily", "stock_zh_index_daily_em"):
+        fn = pick_fn(fname)
+        if fn is None:
+            continue
+        m = norm_hist(call(fn, symbol="sh000300"))
+        if m is not None:
+            return m
+    return None
+
+
+def fetch_all(src: str, kind: str, names: list) -> dict:
+    def work(n):
+        d = fetch_hist(src, kind, n)
+        time.sleep(0.2)
+        return n, d
+
+    res = {}
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        for f in [ex.submit(work, n) for n in names]:
+            try:
+                n, d = f.result()
+                if d is not None:
+                    res[n] = d
+            except Exception as e:
+                warn("fetch_all", f"{type(e).__name__}: {str(e)[:120]}")
+    return res
+
+
+# ------------------------------------------------------------ 打分 ----
+def pick_vol(x: pd.DataFrame):
+    for col in ("amt", "vol"):
+        if col in x.columns:
+            v = x[col].to_numpy(dtype=float)
+            tail = v[-25:]
+            if len(tail) >= 25 and np.isfinite(tail).all() and (tail > 0).all():
+                return v
+    return None
+
+
+def score_at(d: pd.DataFrame, k: int):
+    """用截至第 k 行的数据给板块打分(0-100)。返回 dict 或 None。
+    只统计能算出来的条件, 缺数据的项目不计入分母。"""
+    x = d.iloc[: k + 1]
+    if len(x) < 65:
+        return None
+    c = x["close"].to_numpy(dtype=float)
+    pts = [0.0, 0.0]  # [得分, 满分]
+    tags = []
+
+    def add(cond, w, tag=None):
+        pts[1] += w
+        if cond:
+            pts[0] += w
+            if tag:
+                tags.append(tag)
+
+    ma5, ma5p = c[-5:].mean(), c[-6:-1].mean()
+    ma20, ma20p = c[-20:].mean(), c[-21:-1].mean()
+    ma60 = c[-60:].mean()
+    ma20_5 = c[-25:-5].mean()
+    r5 = c[-1] / c[-6] - 1
+    r20 = c[-1] / c[-21] - 1
+
+    # 趋势 30
+    add(c[-1] > ma20, 8)
+    add(c[-1] > ma60, 7, "站上60日线")
+    add(ma20 > ma60, 5)
+    add(ma20 > ma20_5, 5)
+    add(c[-1] >= c[-20:].max() * 0.97, 5, "近20日高位")
+
+    # 动量 25 (相对沪深300)
+    if "mkt" in x.columns and x["mkt"].notna().tail(21).all():
+        m = x["mkt"].to_numpy(dtype=float)
+        add(r5 > m[-1] / m[-6] - 1, 8, "5日强于大盘")
+        add(r20 > m[-1] / m[-21] - 1, 8)
+    add(r5 > 0, 4)
+    add((np.diff(c[-4:]) > 0).sum() >= 2, 5)
+
+    # 量能 25
+    v = pick_vol(x)
+    vr = None
+    if v is not None:
+        v20 = v[-21:-1].mean()
+        vr = v[-1] / v20 if v20 > 0 else 0
+        v5r = v[-5:].mean() / v20 if v20 > 0 else 0
+        add(1.2 <= vr <= 3.5, 10, "放量")
+        add(v5r > 1.1, 8)
+        add(c[-1] > c[-2] and vr > 1.2, 7, "放量上涨")
+        if c[-1] > ma20 and c[-2] <= ma20p and vr > 1.2:
+            tags.append("放量上穿20日线")
+
+    # 位置与风险 20
+    add(c[-1] / c[-20:].min() - 1 < 0.25, 10)
+    add(r20 < 0.30, 5)
+    add(r5 < 0.15, 5)
+    if r5 >= 0.15:
+        tags.append("短线过热")
+    if ma5 > ma20 and ma5p <= ma20p:
+        tags.append("短均线金叉")
+
+    if pts[1] <= 0:
+        return None
+    return {
+        "score": round(pts[0] / pts[1] * 100, 1),
+        "r5": round(r5 * 100, 2), "r20": round(r20 * 100, 2),
+        "vr": round(vr, 2) if vr is not None else None,
+        "tags": tags,
+    }
+
+
+# ------------------------------------------------------------ 周期 ----
+CYC_KEYS = ["周期阶段", "周期进度%", "本轮天数", "本轮幅度%", "均涨天数", "均涨幅%",
+            "均跌天数", "均跌幅%", "周期均长天", "波段数", "本轮方向", "本轮起点"]
+
+
+def zigzag(c, th: float):
+    """反转幅度 >= th 才确认一个拐点。返回 (已确认拐点[(下标, 价格, 'H'/'L')], 当前方向, 当前极值下标, 当前极值价)。"""
+    pivots = []
+    trend = 0
+    ext_i, ext_p = 0, c[0]
+    for i in range(1, len(c)):
+        p = c[i]
+        if trend == 0:
+            if p >= c[0] * (1 + th):
+                pivots.append((0, c[0], "L"))
+                trend, ext_i, ext_p = 1, i, p
+            elif p <= c[0] * (1 - th):
+                pivots.append((0, c[0], "H"))
+                trend, ext_i, ext_p = -1, i, p
+        elif trend == 1:
+            if p > ext_p:
+                ext_i, ext_p = i, p
+            elif p <= ext_p * (1 - th):
+                pivots.append((ext_i, ext_p, "H"))
+                trend, ext_i, ext_p = -1, i, p
+        else:
+            if p < ext_p:
+                ext_i, ext_p = i, p
+            elif p >= ext_p * (1 + th):
+                pivots.append((ext_i, ext_p, "L"))
+                trend, ext_i, ext_p = 1, i, p
+    return pivots, trend, ext_i, ext_p
+
+
+def cycle_info(df: pd.DataFrame, th: float = CYCLE_TH):
+    """用历史涨跌波段统计板块的平均周期, 并判断当前处在本轮的哪个阶段。
+    历史不足(少于约一年)或波段太少时返回 None。"""
+    c = df["close"].to_numpy(dtype=float)
+    n = len(c)
+    if n < 250:
+        return None
+    pv, trend, ext_i, ext_p = zigzag(c, th)
+    if trend == 0 or len(pv) < 3:
+        return None
+
+    waves = []  # (方向, 天数, 涨跌幅)
+    for a, b in zip(pv[:-1], pv[1:]):
+        waves.append(("up" if a[2] == "L" else "dn", b[0] - a[0], b[1] / a[1] - 1))
+    if pv[0][0] == 0 and len(waves) >= 4:
+        waves = waves[1:]  # 首段起点不是真实拐点, 不计入统计
+    up = [w for w in waves if w[0] == "up"]
+    dn = [w for w in waves if w[0] == "dn"]
+    if len(up) < 2 or len(dn) < 2:
+        return None
+    up_days, up_ret = float(np.mean([w[1] for w in up])), float(np.mean([w[2] for w in up]))
+    dn_days, dn_ret = float(np.mean([w[1] for w in dn])), float(np.mean([w[2] for w in dn]))
+
+    base_i, base_p, _ = pv[-1]
+    days = n - 1 - base_i
+    if trend == 1:   # 当前处于上涨波(自最近一个低点起)
+        gain = c[-1] / base_p - 1
+        prog = max(days / up_days, gain / up_ret) if up_ret > 0 else days / up_days
+        stage = "启动期" if prog < 0.35 else "上升中期" if prog < 0.8 else "上升后期"
+        if c[-1] <= ext_p * (1 - th * 0.5):
+            stage += "·高位回撤"
+        move = gain
+    else:            # 当前处于回落波(自最近一个高点起)
+        drop = c[-1] / base_p - 1
+        prog = max(days / dn_days, drop / dn_ret) if dn_ret < 0 else days / dn_days
+        stage = "回落初期" if prog < 0.35 else "回落中期" if prog < 0.8 else "回落后期"
+        if c[-1] >= ext_p * (1 + th * 0.5):
+            stage += "·反弹中"
+        move = drop
+    return {
+        "周期阶段": stage, "周期进度%": round(min(prog, 1.5) * 100),
+        "本轮天数": int(days), "本轮幅度%": round(move * 100, 1),
+        "均涨天数": round(up_days), "均涨幅%": round(up_ret * 100, 1),
+        "均跌天数": round(dn_days), "均跌幅%": round(dn_ret * 100, 1),
+        "周期均长天": round(up_days + dn_days), "波段数": len(waves),
+        "本轮方向": "涨波" if trend == 1 else "回落波",
+        "本轮起点": df["date"].iloc[base_i].strftime("%Y-%m-%d"),
+    }
+
+
+def score_sector(kind: str, name: str, df: pd.DataFrame, mkt):
+    d = df.copy()
+    if mkt is not None:
+        mm = mkt[["date", "close"]].rename(columns={"close": "mkt"})
+        d = d.merge(mm, on="date", how="left")
+        d["mkt"] = d["mkt"].ffill()
+    now = score_at(d, len(d) - 1)
+    if now is None:
+        return None
+    prev = score_at(d, len(d) - 2)
+    cyc = cycle_info(df) or {}
+    row = {
+        "类型": kind, "板块": name, "数据日期": d["date"].iloc[-1],
+        "得分": now["score"],
+        "前日得分": prev["score"] if prev else None,
+        "变化": round(now["score"] - prev["score"], 1) if prev else None,
+        "5日%": now["r5"], "20日%": now["r20"], "量比": now["vr"],
+        "信号": "、".join(now["tags"][:4]),
+    }
+    for k in CYC_KEYS:
+        row[k] = cyc.get(k)
+    return row
+
+
+def market_env(mkt, ind_data: dict):
+    parts, score, cnt = [], 0, 0
+    if mkt is not None and len(mkt) >= 61:
+        c = mkt["close"].to_numpy(dtype=float)
+        a20, a60 = c[-1] > c[-20:].mean(), c[-1] > c[-60:].mean()
+        score += int(a20) + int(a60)
+        cnt += 2
+        parts.append(f"沪深300{'站上' if a20 else '低于'}20日线、{'站上' if a60 else '低于'}60日线")
+    amts = [d.set_index("date")["amt"] for d in ind_data.values() if "amt" in d.columns]
+    if len(amts) >= 20:
+        t = pd.concat(amts, axis=1)
+        full = t.notna().sum(axis=1) >= 0.8 * t.shape[1]
+        tot = t.sum(axis=1)[full]
+        if len(tot) >= 22 and tot.iloc[-21:-1].mean() > 0:
+            ratio = float(tot.iloc[-1] / tot.iloc[-21:-1].mean())
+            score += int(ratio >= 1.0)
+            cnt += 1
+            parts.append(f"行业板块总成交额为20日均值的{ratio:.2f}倍")
+    if cnt == 0:
+        return "未知", "大盘数据缺失"
+    r = score / cnt
+    return ("偏强" if r >= 0.75 else "中性" if r >= 0.4 else "偏弱"), "；".join(parts)
+
+
+# ------------------------------------------------------------ 轮动 ----
+def rotation_timeline(ind_df: pd.DataFrame) -> pd.DataFrame:
+    """本轮启动先后: 当前处于上涨波、且在 ROT_DAYS 个交易日内从低点启动的板块, 按启动日期从早到晚排序,
+    只保留最近启动的 ROT_N 个。"""
+    if "本轮方向" not in ind_df.columns:
+        return ind_df.iloc[0:0]
+    x = ind_df[(ind_df["本轮方向"] == "涨波") & (ind_df["本轮天数"] <= ROT_DAYS)]
+    x = x.dropna(subset=["本轮起点"]).sort_values(["本轮起点", "得分"], ascending=[True, False])
+    return x.tail(ROT_N)
+
+
+def weekly_returns(data: dict, min_weeks: int = 100):
+    """各板块的周收益矩阵(周五收盘), 样本不足返回 None"""
+    cols = {}
+    for n, d in data.items():
+        s = d[["date", "close"]].copy()
+        s.index = pd.to_datetime(s["date"])
+        w = s["close"].resample("W-FRI").last().dropna()
+        cols[n] = w.pct_change()
+    if not cols:
+        return None
+    m = pd.DataFrame(cols)
+    m = m.dropna(thresh=int(0.8 * m.shape[1])).fillna(0.0)
+    return m if len(m) >= min_weeks else None
+
+
+def lead_lag(w: pd.DataFrame, target: str, max_lag: int = 4, min_corr: float = LEADLAG_MIN):
+    """周收益的滞后相关: 返回 (领先target的板块, 跟随target的板块),
+    每项 (板块, 相差几周, 相关系数), 按相关系数从高到低。只是统计相关, 不代表因果。"""
+    if target not in w.columns:
+        return [], []
+    t = w[target]
+    leaders, followers = [], []
+    for a in w.columns:
+        if a == target:
+            continue
+        s = w[a]
+        lead = [(k, s.shift(k).corr(t)) for k in range(1, max_lag + 1)]    # a 领先 target k 周
+        follow = [(k, s.shift(-k).corr(t)) for k in range(1, max_lag + 1)]  # a 落后 target k 周
+        kl, cl = max(lead, key=lambda z: -9 if pd.isna(z[1]) else z[1])
+        kf, cf = max(follow, key=lambda z: -9 if pd.isna(z[1]) else z[1])
+        if cl >= min_corr:
+            leaders.append((a, kl, float(cl)))
+        if cf >= min_corr:
+            followers.append((a, kf, float(cf)))
+    leaders.sort(key=lambda z: -z[2])
+    followers.sort(key=lambda z: -z[2])
+    return leaders, followers
+
+
+# ------------------------------------------------------------ 主流程 ----
+def fmt_row(i, r) -> str:
+    chg = "" if pd.isna(r["变化"]) else f"({'↑' if r['变化'] > 0 else '↓' if r['变化'] < 0 else '→'}{r['变化']:+.1f})"
+    vr = "" if pd.isna(r["量比"]) else f" 量比{r['量比']}"
+    sig = f" {r['信号']}" if r["信号"] else ""
+    stg = f"[{r['周期阶段']}]" if pd.notna(r["周期阶段"]) else ""
+    return f"{i}. {r['板块']}{stg} **{r['得分']}**{chg} 5日{r['5日%']:+.1f}% 20日{r['20日%']:+.1f}%{vr}{sig}"
+
+
+def cycle_line(r) -> str:
+    if pd.isna(r["周期阶段"]):
+        return f"- {r['板块']}: 周期数据不足(需要约一年以上历史、且至少2轮涨跌波段)"
+    return (
+        f"- {r['板块']} [{r['周期阶段']} 进度{int(r['周期进度%'])}%] "
+        f"本轮已{'涨' if r['本轮幅度%'] >= 0 else '跌'}{r['本轮天数']}天({r['本轮幅度%']:+.1f}%)｜"
+        f"历史均涨{r['均涨天数']}天({r['均涨幅%']:+.1f}%)、均回落{r['均跌天数']}天({r['均跌幅%']:+.1f}%)｜"
+        f"完整周期约{r['周期均长天']}天(共{r['波段数']}段)"
+    )
+
+
+def main():
+    if not FORCE and not is_trade_day(TODAY):
+        print(f"{TODAY} 非交易日, 跳过")
+        return
+
+    src, ind_names = choose_source()
+    if src is None:
+        msg = "所有数据源都不可用(可能被限流), 今日未能计算板块分数。可稍后手动重新运行。"
+        print(msg)
+        push(f"{TODAY} 板块信号: 数据获取失败", msg)
+        sys.exit(1)
+
+    mkt = fetch_market()
+    if mkt is None:
+        print("[warn] 沪深300 数据获取失败, 将不计入相对大盘的条件")
+
+    ind_data = fetch_all(src, "行业", ind_names)
+    print(f"行业板块取到数据: {len(ind_data)} / {len(ind_names)}")
+    if len(ind_data) < 10:
+        msg = f"行业板块数据只取到 {len(ind_data)} 个, 结果不可信, 已停止。可稍后重试。"
+        print(msg)
+        push(f"{TODAY} 板块信号: 数据不足", msg)
+        sys.exit(1)
+
+    rows = []
+    for n, d in ind_data.items():
+        r = score_sector("行业", n, d, mkt)
+        if r:
+            rows.append(r)
+
+    if INCLUDE_CONCEPT:
+        cnames = list_names(src, "概念")[:MAX_CONCEPT]
+        cdata = fetch_all(src, "概念", cnames)
+        print(f"概念板块取到数据: {len(cdata)} / {len(cnames)}")
+        for n, d in cdata.items():
+            r = score_sector("概念", n, d, mkt)
+            if r:
+                rows.append(r)
+
+    res = pd.DataFrame(rows)
+    if res.empty:
+        msg = "没有任何板块算出分数。"
+        print(msg)
+        push(f"{TODAY} 板块信号: 无结果", msg)
+        sys.exit(1)
+    res = res.sort_values(["得分", "20日%"], ascending=False).reset_index(drop=True)
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    asof = res["数据日期"].mode().iloc[0]
+    res.to_csv(f"{OUT_DIR}/sector_scores_{asof.strftime('%Y%m%d')}.csv", index=False, encoding="utf-8-sig")
+
+    env, env_txt = market_env(mkt, ind_data)
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_columns", 30)
+    print(f"\n数据截至 {asof}  大盘环境: {env} ({env_txt})")
+    print(res.head(TOP_N).to_string(index=False))
+
+    ind_df = res[res["类型"] == "行业"].reset_index(drop=True)
+    lines = [
+        f"**数据截至** {asof} | 数据源: {SRC_NAME.get(src, src)} | 行业板块 {len(ind_df)} 个",
+        f"**大盘环境**: {env}（{env_txt}）",
+        "",
+        f"**【行业板块 得分TOP{TOP_N}】**",
+    ]
+    lines += [fmt_row(i + 1, r) for i, r in ind_df.head(TOP_N).iterrows()]
+
+    if ind_df["周期阶段"].notna().any():
+        lines += ["", f"**【得分前8板块的周期位置】**(反转幅度{CYCLE_TH:.0%}划分一轮涨跌)"]
+        lines += [cycle_line(r) for _, r in ind_df.head(8).iterrows()]
+        st = ind_df[ind_df["周期阶段"].fillna("").str.startswith("启动")].head(8)
+        if not st.empty:
+            lines += ["", "**【处于启动期的板块(得分排序)】**"]
+            lines += [f"- {r['板块']} 得分{r['得分']} 本轮仅{r['本轮天数']}天({r['本轮幅度%']:+.1f}%)，历史均涨{r['均涨天数']}天({r['均涨幅%']:+.1f}%)" for _, r in st.iterrows()]
+
+    rot = rotation_timeline(ind_df)
+    if not rot.empty:
+        lines += ["", f"**【轮动先后: 本轮启动时间线】**(自低点起涨、{ROT_DAYS}个交易日内启动, 按启动日期先后)"]
+        for i, (_, r) in enumerate(rot.iterrows(), 1):
+            lines.append(
+                f"{i}. {r['本轮起点']} {r['板块']} 已涨{int(r['本轮天数'])}天({r['本轮幅度%']:+.1f}%) "
+                f"{r['周期阶段']} 得分{r['得分']}"
+            )
+        print("\n轮动时间线:")
+        print(rot[["本轮起点", "板块", "本轮天数", "本轮幅度%", "周期阶段", "得分"]].to_string(index=False))
+
+    wk = weekly_returns(ind_data)
+    if wk is None:
+        print("[warn] 周收益样本不足(需要约2年历史), 跳过领先/跟随分析")
+    elif WATCH:
+        for tgt in [n for n in wk.columns if any(w in n for w in WATCH)][:2]:
+            leaders, followers = lead_lag(wk, tgt)
+            lines += ["", f"**【历史上倾向领先「{tgt}」的板块】**(周收益滞后相关, 样本{len(wk)}周, 仅统计相关、不代表因果)"]
+            lines += [f"- {a} 领先约{k}周 相关{c:.2f}" for a, k, c in leaders[:5]] or ["- 无达到阈值的板块"]
+            if followers:
+                lines += ["", f"**【倾向跟随「{tgt}」的板块】**"]
+                lines += [f"- {a} 滞后约{k}周 相关{c:.2f}" for a, k, c in followers[:3]]
+            print(f"\n{tgt} 领先板块:", leaders[:5], " 跟随板块:", followers[:3])
+
+    up = ind_df.dropna(subset=["变化"]).sort_values("变化", ascending=False).head(5)
+    if not up.empty:
+        lines += ["", "**【较前一日升分最多】**"]
+        lines += [f"- {r['板块']} {r['得分']}（{r['变化']:+.1f}）" for _, r in up.iterrows()]
+
+    if INCLUDE_CONCEPT:
+        con_df = res[res["类型"] == "概念"].reset_index(drop=True)
+        if not con_df.empty:
+            lines += ["", "**【概念板块 得分TOP10】**"]
+            lines += [fmt_row(i + 1, r) for i, r in con_df.head(10).iterrows()]
+
+    if WATCH:
+        mask = res["板块"].apply(lambda s: any(w in s for w in WATCH))
+        w = res[mask]
+        if not w.empty:
+            lines += ["", f"**【关注板块: {'/'.join(WATCH)}】**"]
+            for _, r in w.iterrows():
+                rank = int(res.index[(res["板块"] == r["板块"]) & (res["类型"] == r["类型"])][0]) + 1
+                lines.append(f"- [{r['类型']}] " + fmt_row(rank, r))
+                lines.append("  " + cycle_line(r))
+
+    lines += ["", "说明: 满分100, 由趋势/动量/量能/位置共13项条件汇总, 缺数据的项目不计分。仅为技术面信号, 非投资建议。"]
+    top = ind_df.iloc[0]
+    push(f"{asof} 板块信号 环境{env} 最强:{top['板块']}{top['得分']}", "\n\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()

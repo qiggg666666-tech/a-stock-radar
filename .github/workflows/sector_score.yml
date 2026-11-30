@@ -1,0 +1,47 @@
+name: sector-score
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "非交易日也强制运行(测试用)"
+        type: boolean
+        default: true
+      include_concept:
+        description: "同时给概念板块打分(请求量大, 更容易被限流)"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "40 8 * * 1-5"   # 北京时间 16:40 盘后
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install akshare pandas numpy requests
+      - name: Score sectors and push
+        run: python sector_score.py
+        env:
+          SENDKEY: ${{ secrets.SENDKEY }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}
+          INCLUDE_CONCEPT: ${{ inputs.include_concept && '1' || '0' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sector-scores
+          path: output/
+          retention-days: 14
+          if-no-files-found: ignore

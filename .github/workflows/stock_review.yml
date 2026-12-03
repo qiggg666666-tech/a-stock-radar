@@ -1,0 +1,45 @@
+name: stock-review
+
+on:
+  workflow_dispatch:
+    inputs:
+      code:
+        description: "股票代码(6位, 例如 000158)"
+        required: true
+        default: "000158"
+      low_days:
+        description: "找大底的回看天数(自然日, 默认672即96周)"
+        required: false
+        default: "672"
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install akshare pandas numpy requests
+      - name: Review stock
+        run: python stock_review.py
+        env:
+          CODE: ${{ inputs.code }}
+          LOW_DAYS: ${{ inputs.low_days }}
+          SENDKEY: ${{ secrets.SENDKEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stock-review
+          path: output/
+          retention-days: 14
+          if-no-files-found: ignore

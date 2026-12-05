@@ -1,0 +1,139 @@
+name: bottom-scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "非交易日也强制运行(测试用)"
+        type: boolean
+        default: true
+      near_pct:
+        description: "现价距大底不超过多少%(默认30)"
+        default: "30"
+      per_shard:
+        description: "每片多少只股票(默认400, 全市场约分13片)"
+        default: "400"
+      full_list:
+        description: "有上次结果时也附带完整榜单(默认只推变化)"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "10 9 * * 1-5"   # 北京时间 17:10 盘后
+
+permissions:
+  contents: read
+  actions: read    # 合并步骤要下载上一次运行的结果来做对比
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      trade: ${{ steps.prep.outputs.trade }}
+      total: ${{ steps.prep.outputs.total }}
+      shards: ${{ steps.prep.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install akshare pandas numpy requests
+      - name: Prepare (股票池 + 行业板块)
+        id: prep
+        run: python bottom_scan.py
+        env:
+          MODE: prepare
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}
+          PER_SHARD: ${{ inputs.per_shard || '400' }}
+          SENDKEY: ${{ secrets.SENDKEY }}
+      - uses: actions/upload-artifact@v4
+        if: steps.prep.outputs.trade == 'true'
+        with:
+          name: prep
+          path: prep/
+          retention-days: 3
+
+  scan:
+    needs: prepare
+    if: needs.prepare.outputs.trade == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install akshare pandas numpy requests
+      - uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: prep
+      - name: Scan shard
+        run: python bottom_scan.py
+        env:
+          MODE: scan
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ needs.prepare.outputs.total }}
+          NEAR_PCT: ${{ inputs.near_pct || '30' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-${{ matrix.shard }}
+          path: results/
+          retention-days: 3
+          if-no-files-found: ignore
+
+  merge:
+    needs: [prepare, scan]
+    if: ${{ always() && needs.prepare.outputs.trade == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install akshare pandas numpy requests
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: scan-*
+          path: results
+          merge-multiple: true
+      - name: Download previous result (用来对比变化, 找不到就当第一次)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prev
+          id=$(gh run list --repo "${{ github.repository }}" --workflow "bottom-scan" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          echo "上次成功运行: ${id:-无}"
+          if [ -n "$id" ]; then
+            gh run download "$id" --repo "${{ github.repository }}" -n bottom-scan-final -D prev || echo "下载上次结果失败, 按第一次处理"
+          fi
+          ls -la prev || true
+      - name: Merge and push
+        run: python bottom_scan.py
+        env:
+          MODE: merge
+          SHARD_TOTAL: ${{ needs.prepare.outputs.total }}
+          NEAR_PCT: ${{ inputs.near_pct || '30' }}
+          FULL_LIST: ${{ inputs.full_list && '1' || '0' }}
+          SENDKEY: ${{ secrets.SENDKEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bottom-scan-final
+          path: output/
+          retention-days: 30
+          if-no-files-found: ignore

@@ -1,0 +1,120 @@
+name: bottom-backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "非交易日也强制运行(默认勾选, 回测不依赖今天是否开盘)"
+        type: boolean
+        default: true
+      bt_days:
+        description: "回测最近多少个交易日(默认60)"
+        default: "60"
+      per_shard:
+        description: "每片多少只股票(默认400, 全市场约分13片)"
+        default: "400"
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      trade: ${{ steps.prep.outputs.trade }}
+      total: ${{ steps.prep.outputs.total }}
+      shards: ${{ steps.prep.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install akshare pandas numpy requests
+      - name: Prepare (股票池 + 回测日期)
+        id: prep
+        run: python bottom_backtest.py
+        env:
+          MODE: prepare
+          FORCE: ${{ inputs.force && '1' || '0' }}
+          BT_DAYS: ${{ inputs.bt_days || '60' }}
+          PER_SHARD: ${{ inputs.per_shard || '400' }}
+          SENDKEY: ${{ secrets.SENDKEY }}
+      - uses: actions/upload-artifact@v4
+        if: steps.prep.outputs.trade == 'true'
+        with:
+          name: bt-prep
+          path: prep/
+          retention-days: 3
+
+  scan:
+    needs: prepare
+    if: needs.prepare.outputs.trade == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install akshare pandas numpy requests
+      - uses: actions/download-artifact@v4
+        with:
+          name: bt-prep
+          path: prep
+      - name: Backtest shard
+        run: python bottom_backtest.py
+        env:
+          MODE: scan
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ needs.prepare.outputs.total }}
+          BT_DAYS: ${{ inputs.bt_days || '60' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bt-scan-${{ matrix.shard }}
+          path: results/
+          retention-days: 3
+          if-no-files-found: ignore
+
+  merge:
+    needs: [prepare, scan]
+    if: ${{ always() && needs.prepare.outputs.trade == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install akshare pandas numpy requests
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bt-scan-*
+          path: results
+          merge-multiple: true
+      - name: Merge and push
+        run: python bottom_backtest.py
+        env:
+          MODE: merge
+          SHARD_TOTAL: ${{ needs.prepare.outputs.total }}
+          BT_DAYS: ${{ inputs.bt_days || '60' }}
+          SENDKEY: ${{ secrets.SENDKEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bottom-backtest-final
+          path: output/
+          retention-days: 30
+          if-no-files-found: ignore

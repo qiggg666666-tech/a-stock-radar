@@ -1,0 +1,71 @@
+name: blank-volume-backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "回测交易日数 (最多60)"
+        default: "20"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas requests
+      - run: python -u blank_volume_backtest.py --days "$DAYS" --shard "${{ matrix.shard }}/10"
+        env:
+          DAYS: ${{ inputs.days }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bt-${{ matrix.shard }}
+          path: |
+            part_*.csv
+            stat_*.json
+
+  merge:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas requests
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bt-*
+          path: parts
+      - run: |
+          set -o pipefail
+          python -u blank_volume_backtest.py --merge parts | tee backtest.log
+      - name: Push to ServerChan
+        env:
+          SENDKEY: ${{ secrets.SENDKEY }}
+        run: |
+          python - <<'PY'
+          import os, requests
+          text = open("backtest.log", encoding="utf-8").read()
+          r = requests.post(f"https://sctapi.ftqq.com/{os.environ['SENDKEY']}.send",
+                            data={"title": "量能空白回测", "desp": text.replace("\n", "\n\n")},
+                            timeout=20)
+          print(r.status_code, r.text)
+          r.raise_for_status()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backtest-result
+          path: |
+            backtest_detail.csv
+            backtest.log
+          if-no-files-found: ignore

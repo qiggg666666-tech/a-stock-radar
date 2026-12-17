@@ -1,0 +1,123 @@
+name: blank-volume-scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "回看日期 YYYY-MM-DD (留空=最新)"
+        required: false
+        default: ""
+      codes:
+        description: "股票代码, 空格分隔 (留空=全市场)"
+        required: false
+        default: ""
+  # 手动验证通过后, 取消下面两行注释 (北京时间周一到周五 15:30)
+  # schedule:
+  #   - cron: "30 7 * * 1-5"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install pandas requests
+
+      - name: Scan
+        env:
+          SCAN_DATE: ${{ inputs.date }}
+          SCAN_CODES: ${{ inputs.codes }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # 指定股票时只用第0片
+          if [ -n "$SCAN_CODES" ] && [ "$SHARD" != "0" ]; then
+            echo "指定股票模式, 本片跳过"
+            exit 0
+          fi
+          python -u blank_volume_scan.py ${SCAN_DATE:+--date "$SCAN_DATE"} --shard "$SHARD/10" $SCAN_CODES
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.shard }}
+          path: |
+            part_*.csv
+            stat_*.json
+          if-no-files-found: ignore
+
+  merge:
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install pandas requests
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+
+      - name: Merge
+        env:
+          SCAN_CODES: ${{ inputs.codes }}
+        run: |
+          set -o pipefail
+          N=10
+          if [ -n "$SCAN_CODES" ]; then N=1; fi
+          python -u blank_volume_scan.py --merge parts --shards $N | tee scan.log
+
+      - name: Push to ServerChan
+        env:
+          SENDKEY: ${{ secrets.SENDKEY }}
+        run: |
+          python - <<'PY'
+          import glob, os, requests
+          import pandas as pd
+
+          key = os.environ.get("SENDKEY")
+          if not key:
+              raise SystemExit("未设置 SENDKEY")
+
+          files = glob.glob("blank_volume_*.csv")
+          if files:
+              df = pd.read_csv(files[0], dtype={"代码": str})
+              lines = [f"数据截至 {df['日期'].iloc[0]}"]
+              for kind, g in df.groupby("类型"):
+                  lines.append(f"### {kind} {len(g)}只")
+                  for _, r in g.head(20).iterrows():
+                      lines.append(f"- {r['代码']} {r['名称']} 涨幅{r['涨幅%']}% 缩量比{r['缩量比']}")
+              title = f"量能空白扫描 {len(df)}只"
+          else:
+              lines = ["没有符合条件的股票"]
+              title = "量能空白扫描 0只"
+
+          warn = [l.strip() for l in open("scan.log", encoding="utf-8") if "失败" in l]
+          desp = "\n\n".join(warn + lines)
+          r = requests.post(f"https://sctapi.ftqq.com/{key}.send",
+                            data={"title": title, "desp": desp}, timeout=20)
+          print(r.status_code, r.text)
+          r.raise_for_status()
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blank-volume-result
+          path: |
+            blank_volume_*.csv
+            scan.log
+          if-no-files-found: ignore

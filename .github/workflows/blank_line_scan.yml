@@ -1,0 +1,133 @@
+name: blank-line-scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      codes:
+        description: "股票代码, 空格分隔 (留空=全市场); 校准填: 000881 000796"
+        required: false
+        default: ""
+      skip_last:
+        description: "去掉最新N天 (校准填1, 看圈出来的那4天; 全市场填0)"
+        required: false
+        default: "0"
+      window:
+        description: "观察天数 (默认3)"
+        required: false
+        default: "3"
+  # 手动验证通过后, 取消下面两行注释 (北京时间周一到周五 15:30), 用来每天积累快照
+  # schedule:
+  #   - cron: "30 7 * * 1-5"
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas requests
+      - name: Scan
+        env:
+          SCAN_CODES: ${{ inputs.codes }}
+          SKIP: ${{ inputs.skip_last }}
+          WINDOW: ${{ inputs.window }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # 指定股票时只用第0片
+          if [ -n "$SCAN_CODES" ] && [ "$SHARD" != "0" ]; then
+            echo "指定股票模式, 本片跳过"
+            exit 0
+          fi
+          python -u blank_line_scan.py --skip-last "${SKIP:-0}" --window "${WINDOW:-3}" --shard "$SHARD/10" $SCAN_CODES
+      - uses: actions/upload-artifact@v4
+        with:
+          name: line-${{ matrix.shard }}
+          path: |
+            part_*.csv
+            stat_*.json
+          if-no-files-found: ignore
+
+  merge:
+    needs: scan
+    if: ${{ inputs.codes == '' && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas requests
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: line-*
+          path: parts
+      - name: Merge
+        run: |
+          set -o pipefail
+          python -u blank_line_scan.py --merge parts | tee scan.log
+      - name: Save snapshot
+        id: save
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add snapshots/
+          git commit -m "snapshot $(date -u +%F)" || echo "无新快照"
+          git push
+      - name: Push to ServerChan
+        if: ${{ !cancelled() }}
+        env:
+          SENDKEY: ${{ secrets.SENDKEY }}
+          SAVE_OUTCOME: ${{ steps.save.outcome }}
+        run: |
+          python - <<'PY'
+          import glob, os, requests
+          import pandas as pd
+
+          key = os.environ.get("SENDKEY")
+          if not key:
+              raise SystemExit("未设置 SENDKEY")
+
+          warn = [l.strip() for l in open("scan.log", encoding="utf-8")
+                  if l.startswith("警告")]
+          if os.environ.get("SAVE_OUTCOME") == "failure":
+              warn.append("警告: 快照未保存到仓库, 请到 Settings > Actions > General 把 Workflow permissions 改成 Read and write")
+
+          files = sorted(glob.glob("snapshots/line_*.csv"))
+          if not files:
+              title, lines = "均价线连贯横盘: 无数据", warn or ["没有生成快照"]
+          else:
+              df = pd.read_csv(files[-1], dtype={"代码": str})
+              hit = df[df["连贯"] == 1].sort_values("价格带%")
+              day = df["日期"].iloc[0]
+              title = f"均价线连贯横盘 {len(hit)}只"
+              lines = [f"数据截至 {day}, 有效 {len(df)} 只, 符合 {len(hit)} 只"] + warn
+              if len(hit) > 300:
+                  lines.append("符合数量过多, 形态没有辨识度")
+              lines.append(f"### 价格带最窄的前{min(40, len(hit))}只")
+              for _, r in hit.head(40).iterrows():
+                  lines.append(f"- {r['代码']} {r['名称']} 价格带{r['价格带%']}% 漂移{r['漂移%']}%")
+
+          r = requests.post(f"https://sctapi.ftqq.com/{key}.send",
+                            data={"title": title, "desp": "\n\n".join(lines)}, timeout=20)
+          print(r.status_code, r.text)
+          r.raise_for_status()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: line-result
+          path: |
+            snapshots/*.csv
+            scan.log
+          if-no-files-found: ignore

@@ -1,0 +1,66 @@
+name: sh-three-lines
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "fit=反推参数, analyze=分析画图"
+        type: choice
+        options: [fit, analyze]
+        default: fit
+      period:
+        description: "周期"
+        type: choice
+        options: [daily, "5", "15", "30", "60"]
+        default: daily
+      n:
+        description: "均线周期"
+        default: "10"
+      ma:
+        description: "均线类型"
+        type: choice
+        options: [sma, ema]
+        default: sma
+  # 手动验证通过后再取消注释（北京时间工作日 15:30；节假日也会运行，GitHub 可能延迟）
+  # schedule:
+  #   - cron: "30 7 * * 1-5"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install akshare pandas matplotlib
+
+      - name: 运行脚本
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode || 'analyze' }}
+          PERIOD: ${{ inputs.period || 'daily' }}
+          N: ${{ inputs.n || '10' }}
+          MA: ${{ inputs.ma || 'sma' }}
+          MPLBACKEND: Agg
+        run: |
+          args=(--period "$PERIOD" --n "$N" --ma "$MA")
+          if [ "$MODE" = "fit" ]; then args+=(--fit); fi
+          python sh_three_lines.py "${args[@]}" | tee report.txt
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传结果
+        uses: actions/upload-artifact@v4
+        with:
+          name: sh-three-lines-${{ github.run_number }}
+          path: |
+            report.txt
+            sh_three_lines.png
+          if-no-files-found: warn

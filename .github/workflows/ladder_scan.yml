@@ -1,0 +1,104 @@
+name: ladder-scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      codes:
+        description: "校准用: 股票代码, 空格分隔 (留空=全市场); 例: 002912"
+        required: false
+        default: ""
+  # 每个工作日北京时间 11:40 自动运行 (GitHub 的 cron 用 UTC: 03:40 UTC = 11:40 北京)
+  # 想周末也跑, 把 1-5 改成 *
+  schedule:
+    - cron: "40 3 * * 1-5"
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas requests
+      - name: Scan
+        env:
+          SCAN_CODES: ${{ inputs.codes }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if [ -n "$SCAN_CODES" ] && [ "$SHARD" != "0" ]; then
+            echo "指定股票模式, 本片跳过"
+            exit 0
+          fi
+          python -u ladder_scan.py --shard "$SHARD/10" $SCAN_CODES
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ladder-${{ matrix.shard }}
+          path: |
+            part_*.csv
+            stat_*.json
+          if-no-files-found: ignore
+
+  merge:
+    needs: scan
+    if: ${{ inputs.codes == '' && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas requests
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ladder-*
+          path: parts
+      - name: Merge
+        run: |
+          set -o pipefail
+          python -u ladder_scan.py --merge parts | tee scan.log
+      - name: Save snapshot
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add snapshots/
+          git commit -m "ladder snapshot $(date -u +%F)" || echo "无新快照"
+          git push
+      - name: Push to ServerChan
+        if: ${{ !cancelled() }}
+        env:
+          SENDKEY: ${{ secrets.SENDKEY }}
+        run: |
+          python - <<'PY'
+          import os, requests
+          text = open("ladder.md", encoding="utf-8").read() if os.path.exists("ladder.md") else "没有结果"
+          warn = [l.strip() for l in open("scan.log", encoding="utf-8") if l.startswith("警告")]
+          desp = ("\n\n".join(warn) + "\n\n" if warn else "") + text
+          desp = desp[:12000]            # 太长的消息容易被拒收
+          key = os.environ.get("SENDKEY", "")
+          print("SENDKEY 已设置" if key else "SENDKEY 为空: 请检查仓库 Secrets")
+          title = "五级低点阶梯 " + text.split("\n")[0][:30]
+          r = requests.post(f"https://sctapi.ftqq.com/{key}.send", data={"title": title, "desp": desp}, timeout=20)
+          print("HTTP", r.status_code, "返回:", r.text[:300])
+          ok = r.status_code == 200 and r.json().get("code") == 0   # Server酱出错时也返回200, 要看 code
+          if not ok:
+              raise SystemExit("Server酱没有接收这条消息, 原因见上一行返回")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ladder-result
+          path: |
+            snapshots/ladder_*.csv
+            ladder.md
+            scan.log
+          if-no-files-found: ignore

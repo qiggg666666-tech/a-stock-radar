@@ -1,0 +1,118 @@
+name: stock-three-lines
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check=诊断指定个股, scan=全市场分片扫描"
+        type: choice
+        options: [check, scan]
+        default: check
+      codes:
+        description: "个股代码(仅check)，逗号分隔"
+        default: "003043,002583"
+      max_bias:
+        description: "最大乖离%"
+        default: "8"
+      min_vol:
+        description: "最小量比"
+        default: "1.2"
+
+permissions:
+  contents: read
+
+env:
+  SHARDS: ${{ inputs.mode == 'scan' && '10' || '1' }}
+  CODES: ${{ inputs.mode == 'check' && inputs.codes || '' }}
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(inputs.mode == 'scan' && '[1,2,3,4,5,6,7,8,9,10]' || '[1]') }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install baostock pandas
+
+      - name: 扫描分片
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          MAX_BIAS: ${{ inputs.max_bias }}
+          MIN_VOL: ${{ inputs.min_vol }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          if [ "${{ inputs.mode }}" = "check" ] && [ -z "$CODES" ]; then
+            echo "::error::check 模式需要填写代码"; exit 1
+          fi
+          python stock_three_lines.py --shard "$SHARD/$SHARDS" --codes "$CODES" \
+            --max-bias "$MAX_BIAS" --min-vol "$MIN_VOL"
+
+      - name: 上传分片
+        uses: actions/upload-artifact@v6
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard_*.json
+          overwrite: true
+          if-no-files-found: warn
+
+  merge:
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install baostock pandas
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: shard-*
+          path: shards
+          merge-multiple: true
+
+      - name: 合并结果
+        run: |
+          python stock_three_lines.py --merge shards --shards "$SHARDS" --codes "$CODES"
+          { echo '```'; cat picks_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Server酱推送
+        shell: bash
+        env:
+          SENDKEY: ${{ secrets.SENDKEY }}
+        run: |
+          if [ -z "$SENDKEY" ]; then echo "::error::未配置 SENDKEY"; exit 1; fi
+          title="$(head -n1 picks_report.txt)"
+          { echo '```'; cat picks_report.txt; echo '```'; } > desp.md
+          resp=$(curl -sS --fail-with-body --max-time 30 --retry 2 \
+            "https://sctapi.ftqq.com/${SENDKEY}.send" \
+            --data-urlencode "title=${title}" \
+            --data-urlencode "desp@desp.md")
+          echo "$resp"
+          echo "$resp" | jq -e '.code == 0' > /dev/null
+
+      - name: 上传结果
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: stock-three-lines-${{ github.run_number }}
+          path: |
+            picks_report.txt
+            three_lines_picks.csv
+          if-no-files-found: warn

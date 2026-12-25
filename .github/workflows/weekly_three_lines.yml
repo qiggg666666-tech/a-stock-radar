@@ -1,0 +1,81 @@
+name: weekly-three-lines
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install akshare pandas
+
+      - name: 检验多周期三线
+        shell: bash
+        run: |
+          cat > weekly.py <<'PY'
+          import akshare as ak
+          import pandas as pd
+
+          N = 13
+          CHART = (3805, 3768, 3729)  # 从截图目测的上线、中线、下线
+
+          df = ak.index_zh_daily_sina(symbol="sh000001")
+          df.index = pd.to_datetime(df["date"])
+          df = df.sort_index()
+          w = df.resample("W-FRI").agg({"low": "min", "close": "last"}).dropna().astype(float)
+
+          def bars(k):
+              """每 k 周合成一根，从最新一周往前分组"""
+              g = (len(w) - 1 - pd.RangeIndex(len(w))) // k
+              return w.groupby(g.values).agg({"low": "min", "close": "last"}).sort_index(ascending=False)
+
+          def three(c, n, kind):
+              m = c.rolling(n).mean() if kind == "MA" else c.ewm(span=n, adjust=False, min_periods=n).mean()
+              up, mid = m.iloc[-2], m.iloc[-1]
+              return up, mid, 2 * mid - up
+
+          def error(v):
+              return sum(abs(a - b) for a, b in zip(v, CHART)) / 3
+
+          print(f"数据截至 {df.index[-1].date()}，上证 {w['close'].iloc[-1]:.2f}")
+          print("截图: 三线", CHART, "；约3455的低点在倒数第3根")
+          for k in (1, 2, 3):
+              t = bars(k)
+              back = len(t) - 1 - t.index.get_loc(t["low"].tail(30).idxmin())
+              res = []
+              for n in range(5, 61):
+                  for kind in ("MA", "EMA"):
+                      v = three(t["close"], n, kind)
+                      if pd.notna(v[0]):
+                          res.append((error(v), kind, n, v))
+              print(f"\n【{k}周一根】近30根最低点在倒数第{back + 1}根")
+              for e, kind, n, v in sorted(res)[:2]:
+                  print(f"  {kind}{n}: {v[0]:.0f}/{v[1]:.0f}/{v[2]:.0f} 误差{e:.1f}")
+              v = three(t["close"], N, "MA")
+              print(f"  MA{N}: {v[0]:.0f}/{v[1]:.0f}/{v[2]:.0f} 误差{error(v):.1f}")
+
+          # 用双周线倒推紫线（键=往前第几根，值=截图读数）
+          POINTS = {0: 3456, 3: 3449, 6: 3436, 9: 3414, 13: 3378, 18: 3321, 22: 3287}
+          c = bars(2)["close"]
+          res = []
+          for n in range(14, 261):
+              for kind in ("MA", "EMA"):
+                  m = c.rolling(n).mean() if kind == "MA" else c.ewm(span=n, adjust=False, min_periods=n).mean()
+                  e = sum(abs(m.iloc[-1 - k] - v) for k, v in POINTS.items()) / len(POINTS)
+                  if pd.notna(e):
+                      res.append((e, kind, n, m.iloc[-1]))
+          print("\n【紫线倒推·双周】误差<10才可信")
+          for e, kind, n, now in sorted(res)[:3]:
+              print(f"  {kind}{n}: 现值{now:.0f} 误差{e:.1f} 与3462差{now - 3462:+.0f}")
+          PY
+          python weekly.py | tee report.txt
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

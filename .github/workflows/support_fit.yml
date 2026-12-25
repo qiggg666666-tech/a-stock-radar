@@ -1,0 +1,53 @@
+name: support-fit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install akshare pandas
+
+      - name: 倒推支撑线
+        shell: bash
+        run: |
+          cat > fit.py <<'PY'
+          import akshare as ak
+          import pandas as pd
+
+          # 从截图估读的紫线：{往前第几根周K: 数值}，误差约±5点
+          POINTS = {0: 3456, 3: 3449, 6: 3436, 9: 3414, 13: 3378, 18: 3321, 22: 3287}
+          SUPPORT = 3462
+
+          df = ak.index_zh_daily_sina(symbol="sh000001")
+          s = df.set_index(pd.to_datetime(df["date"]))["close"].astype(float).sort_index()
+          w = s.resample("W-FRI").last().dropna()
+
+          res = []
+          for n in range(5, 261):
+              for kind, line in (("MA", w.rolling(n).mean()),
+                                 ("EMA", w.ewm(span=n, adjust=False, min_periods=n).mean())):
+                  vals = [line.iloc[-1 - k] for k in POINTS]
+                  err = sum(abs(v - t) for v, t in zip(vals, POINTS.values())) / len(POINTS)
+                  if pd.notna(err):
+                      res.append((err, kind, n, line.iloc[-1]))
+
+          close = s.iloc[-1]
+          print(f"数据截至 {s.index[-1].date()}，上证收盘 {close:.2f}")
+          print("周线拟合结果（平均误差<10点才可信）:")
+          for err, kind, n, now in sorted(res)[:5]:
+              print(f"  周{kind}{n}: 现值 {now:.0f}，误差 {err:.1f}，"
+                    f"与{SUPPORT}差 {now - SUPPORT:+.0f}，距收盘 {(now / close - 1) * 100:+.1f}%")
+          PY
+          python fit.py | tee report.txt
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

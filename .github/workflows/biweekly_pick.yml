@@ -1,0 +1,133 @@
+name: biweekly-pick
+
+on:
+  workflow_dispatch:
+    inputs:
+      codes:
+        description: "候选股代码，逗号分隔"
+        default: "600579,600135,003020,600152,300479,301588,002245,002474,688291,603650,301291,002922,301328,603072,000408,300083,688710,688378,002850,300505"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install "akshare>=1.20.65" pandas
+
+      - name: 双周线复核
+        shell: bash
+        env:
+          CODES: ${{ inputs.codes }}
+        run: |
+          cat > pick.py <<'PY'
+          import datetime as dt
+          import os
+          import time
+
+          import akshare as ak
+          import pandas as pd
+
+          NAMES = dict(x.split(":") for x in (
+              "600579:中化装备,600135:乐凯胶片,003020:立方制药,600152:维科技术,"
+              "300479:神思电子,301588:美新科技,002245:蔚蓝锂芯,002474:榕基软件,"
+              "688291:金橙子,603650:彤程新材,301291:明阳电气,002922:伊戈尔,"
+              "301328:维峰电子,603072:天和磁材,000408:藏格矿业,300083:创世纪,"
+              "688710:益诺思,688378:奥来德,002850:科达利,300505:川金诺").split(","))
+
+          def load(code):
+              """新浪前复权日线，失败重试 3 次"""
+              symbol = ("sh" if code.startswith("6") else "sz") + code
+              for attempt in range(3):
+                  try:
+                      df = ak.stock_zh_a_hist_sina(
+                          symbol=symbol, period="daily", start_date="20150101",
+                          end_date=dt.date.today().strftime("%Y%m%d"), adjust="qfq")
+                      if df.empty:
+                          raise ValueError("无数据")
+                      s = df.set_index(pd.to_datetime(df["date"]))["close"]
+                      return s.astype(float).sort_index().dropna()
+                  except Exception:
+                      if attempt == 2:
+                          raise
+                      time.sleep(5 * (attempt + 1))
+
+          def check(code):
+              name = NAMES.get(code, "")
+              s = load(code)
+              w = s.resample("W-FRI").last().dropna()
+              group = (len(w) - 1 - pd.RangeIndex(len(w))) // 2
+              c = w.groupby(group.values).last().sort_index(ascending=False)
+              close = c.iloc[-1]
+
+              m13 = c.rolling(13).mean()
+              mid, up = m13.iloc[-1], m13.iloc[-2]
+              if pd.isna(up):
+                  raise RuntimeError("上市时间太短")
+              top = max(up, mid, 2 * mid - up)
+              rising = mid >= up
+              m89 = c.rolling(89).mean().iloc[-1]
+              dist = None if pd.isna(m89) else (close / m89 - 1) * 100
+
+              if close > top and rising and (dist is None or dist > 0):
+                  grade = "A 中期转强"
+              elif close > top:
+                  grade = "B 站上三线"
+              elif dist is not None and 0 <= dist <= 10:
+                  grade = "C 贴近MA89支撑"
+              else:
+                  grade = "D 不选"
+
+              sup = "无(上市不足)" if dist is None else f"{m89:.2f}({dist:+.0f}%)"
+              text = (f"{code} {name} 收{close:.2f} 双周MA13 {mid:.2f}"
+                      f"{'向上' if rising else '向下'} 距三线顶{(close / top - 1) * 100:+.0f}% MA89 {sup}")
+              return grade, text, str(s.index[-1].date())
+
+          results, errors, dates = [], [], []
+          for code in os.environ["CODES"].replace("，", ",").split(","):
+              code = code.strip()
+              if not code:
+                  continue
+              try:
+                  grade, text, date = check(code)
+                  results.append((grade, text))
+                  dates.append(date)
+              except Exception as e:
+                  errors.append(f"{code}: {e}")
+              time.sleep(1)
+
+          if not results:
+              raise SystemExit(f"全部查询失败: {errors[:3]}")
+          out = [f"【{max(dates)}】双周线复核"]
+          for g in sorted({g for g, _ in results}):
+              out.append(f"\n{g}")
+              out += [t for x, t in results if x == g]
+          if errors:
+              out.append("\n失败: " + "；".join(errors))
+          print("\n".join(out))
+          with open("report.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(out) + "\n")
+          PY
+          python pick.py
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Server酱推送
+        shell: bash
+        env:
+          SENDKEY: ${{ secrets.SENDKEY }}
+        run: |
+          if [ -z "$SENDKEY" ]; then echo "::error::未配置 SENDKEY"; exit 1; fi
+          { echo '```'; cat report.txt; echo '```'; } > desp.md
+          resp=$(curl -sS --fail-with-body --max-time 30 --retry 2 \
+            "https://sctapi.ftqq.com/${SENDKEY}.send" \
+            --data-urlencode "title=$(head -n1 report.txt)" \
+            --data-urlencode "desp@desp.md")
+          echo "$resp"
+          echo "$resp" | jq -e '.code == 0' > /dev/null

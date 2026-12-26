@@ -1,0 +1,153 @@
+name: volume-backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      sample:
+        description: "随机抽样股票数"
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install "akshare>=1.20.65" pandas
+
+      - name: 回测
+        shell: bash
+        env:
+          SAMPLE: ${{ inputs.sample }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          cat > vol.py <<'PY'
+          import datetime as dt
+          import os
+          import random
+          import time
+          import warnings
+
+          import akshare as ak
+          import pandas as pd
+
+          warnings.filterwarnings("ignore", category=UserWarning)
+          N, HOLD = 13, (2, 4, 8)  # 持有周数
+          deadline = time.time() + 70 * 60
+          end = dt.date.today().strftime("%Y%m%d")
+
+          def load(code):
+              symbol = ("sh" if code.startswith("6") else "sz") + code
+              for attempt in range(2):
+                  try:
+                      df = ak.stock_zh_a_hist_sina(
+                          symbol=symbol, period="daily", start_date="20150101",
+                          end_date=end, adjust="qfq")
+                      df.index = pd.to_datetime(df["date"])
+                      return df[["close", "volume"]].astype(float).sort_index()
+                  except Exception:
+                      if attempt == 1:
+                          raise
+                      time.sleep(2)
+
+          def samples(df):
+              """双周K以当周为终点；量比 = 本双周成交量 / 此前6根双周均量"""
+              r = df.resample("W-FRI")
+              x = pd.DataFrame({"c": r["close"].last(),
+                                "v": r["volume"].sum(min_count=1)}).dropna()
+              w, v2 = x["c"], x["v"].rolling(2).sum()
+              parts = []
+              for p in (0, 1):
+                  c, v = w.iloc[p::2], v2.iloc[p::2]
+                  mid = c.rolling(N).mean()
+                  up = mid.shift(1)
+                  top = pd.concat([up, mid, 2 * mid - up], axis=1).max(axis=1, skipna=False)
+                  parts.append(pd.DataFrame({
+                      "c": c, "top": top, "rising": mid >= up,
+                      "vr": v / v.shift(1).rolling(6).mean(),
+                      "new": (c > top) & (c.shift(1) <= top.shift(1))}))
+              d = pd.concat(parts).sort_index().dropna(subset=["top", "vr"])
+              if d.empty:
+                  return d
+              d["dist"] = (d["c"] / d["top"] - 1) * 100
+              for h in HOLD:
+                  d[f"r{h}"] = (w.shift(-h) / w - 1) * 100
+              low = pd.concat([w.shift(-i) for i in range(1, 9)], axis=1).min(axis=1, skipna=False)
+              d["dd"] = ((low / w - 1) * 100).clip(upper=0)
+              return d.dropna(subset=[f"r{HOLD[-1]}"])
+
+          # 清单接口不稳定，直接按代码段随机抽号，查不到的跳过
+          ranges = [(600000, 602000), (603000, 604000), (1, 1000),
+                    (2001, 3000), (300001, 301000), (688001, 688700)]
+          codes = [f"{n:06d}" for a, b in ranges for n in range(a, b)]
+          random.Random(2026).shuffle(codes)
+          target = int(os.environ["SAMPLE"])
+
+          frames, failed, streak = [], 0, 0
+          for code in codes:
+              if len(frames) >= target or time.time() > deadline:
+                  break
+              try:
+                  d = samples(load(code))
+                  streak = 0
+                  if len(d):
+                      frames.append(d)
+                      if len(frames) % 50 == 0:
+                          print(f"进度 {len(frames)}/{target}")
+              except Exception as e:
+                  failed, streak = failed + 1, streak + 1
+                  if streak >= 40:
+                      print(f"连续失败40次，停止: {type(e).__name__} {e}")
+                      break
+              time.sleep(0.5)
+          if not frames:
+              raise SystemExit("没有可用数据")
+
+          d = pd.concat(frames)
+          d.index.name = "date"
+          for h in HOLD:  # 超额 = 个股收益 - 同一周全部样本均值
+              d[f"x{h}"] = d[f"r{h}"] - d.groupby(level="date")[f"r{h}"].transform("mean")
+
+          d = d.dropna(subset=["top", "new"]).astype({"new": bool, "rising": bool})
+          SPLIT = pd.Timestamp("2021-01-01")
+
+          def stat(name, g):
+              out = [f"{name}  样本{len(g)}"]
+              ok = True
+              for label, part in (("2021前", g[g.index < SPLIT]), ("2021后", g[g.index >= SPLIT])):
+                  if len(part) < 100:
+                      out.append(f"  {label}: 样本{len(part)}，不足100")
+                      ok = False
+                      continue
+                  out.append(f"  {label}(n={len(part)}): " + " ".join(
+                      f"{h}周超额{part[f'x{h}'].mean():+.1f}%" for h in HOLD)
+                      + f" 4周胜率{(part['r4'] > 0).mean() * 100:.0f}% 回落{part['dd'].mean():.1f}%")
+                  ok = ok and part["x4"].mean() > 1
+              out.append("  判定: " + ("通过" if ok else "不通过"))
+              return out
+
+          events = d[d["new"] & (d["dist"] <= 10)]
+          out = [f"放量突破回测：成功{len(frames)}只，无效或失败代码{failed}个",
+                 f"区间 {d.index.min().date()} 至 {d.index.max().date()}",
+                 "事件: 首次站上双周三线且距顶≤10%",
+                 "通过标准: 两个时期各≥100个样本且4周超额都>1%"]
+          for label, g0 in (("主线向上", events[events["rising"]]),
+                            ("主线向下", events[~events["rising"]])):
+              out.append(f"\n== {label} ==")
+              for a, b, name in ((0, 0.8, "缩量<0.8"), (0.8, 1.5, "平量0.8-1.5"),
+                                 (1.5, 2.5, "放量1.5-2.5"), (2.5, 1e9, "巨量≥2.5")):
+                  out += stat(name, g0[(g0["vr"] >= a) & (g0["vr"] < b)])
+          text = "\n".join(out)
+          print(text)
+          with open("report.txt", "w", encoding="utf-8") as f:
+              f.write(text + "\n")
+          PY
+          python vol.py
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

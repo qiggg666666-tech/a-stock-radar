@@ -1,0 +1,245 @@
+name: support-scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_gain:
+        description: "近7天最小涨幅%"
+        default: "5"
+      limit:
+        description: "只扫前N只(试跑用)，0=全市场"
+        default: "100"
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: pip install "akshare>=1.20.65" pandas
+      - name: 生成股票清单
+        env:
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          cat > prep.py <<'PY'
+          import json, os
+          import akshare as ak
+
+          prefixes = ("60", "00", "30", "68")
+          try:
+              info = ak.stock_info_a_code_name()
+              names = {str(c).zfill(6): n for c, n in zip(info["code"], info["name"])}
+              codes = sorted(c for c in names if c.startswith(prefixes))
+          except Exception as e:  # 清单接口失败时按代码段扫描
+              print(f"::warning::清单获取失败，改用代码段: {e}")
+              names = {}
+              ranges = [(1, 3100), (300001, 302000), (600000, 606000), (688001, 688900)]
+              codes = [f"{n:06d}" for a, b in ranges for n in range(a, b)]
+          limit = int(os.environ["LIMIT"])
+          if limit:  # 均匀抽取，覆盖各板块
+              codes = codes[::max(len(codes) // limit, 1)][:limit]
+          with open("codes.json", "w", encoding="utf-8") as f:
+              json.dump({"codes": codes, "names": names}, f, ensure_ascii=False)
+          print(f"待扫描 {len(codes)} 个代码")
+          PY
+          python prep.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: codes
+          path: codes.json
+          overwrite: true
+
+  scan:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: pip install "akshare>=1.20.65" pandas
+      - uses: actions/download-artifact@v7
+        with:
+          name: codes
+      - name: 扫描
+        env:
+          SHARD: ${{ matrix.shard }}
+          MIN_GAIN: ${{ inputs.min_gain }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          cat > scan.py <<'PY'
+          import datetime as dt
+          import json, os, time, warnings
+          import akshare as ak
+          import pandas as pd
+
+          warnings.filterwarnings("ignore", category=UserWarning)
+          data = json.load(open("codes.json", encoding="utf-8"))
+          shard, min_gain = int(os.environ["SHARD"]), float(os.environ["MIN_GAIN"])
+          codes, names = data["codes"][shard::12], data["names"]
+          end = dt.date.today().strftime("%Y%m%d")
+          deadline = time.time() + 85 * 60
+
+          idx = ak.index_zh_daily_sina(symbol="sh000001")
+          market_date = pd.to_datetime(idx["date"]).max()
+
+          def load(code):
+              symbol = ("sh" if code.startswith("6") else "sz") + code
+              for attempt in range(2):
+                  try:
+                      df = ak.stock_zh_a_hist_sina(
+                          symbol=symbol, period="daily", start_date="20200101",
+                          end_date=end, adjust="qfq")
+                      df.index = pd.to_datetime(df["date"])
+                      return df.sort_index()
+                  except Exception:
+                      if attempt:
+                          raise
+                      time.sleep(2)
+
+          def three(c):
+              m = c.rolling(13).mean()
+              up, mid = m.iloc[-2], m.iloc[-1]
+              return [up, mid, 2 * mid - up]
+
+          def evaluate(code):
+              df = load(code)
+              s = df["close"].astype(float).dropna()
+              if len(s) < 60 or s.index[-1] != market_date:
+                  return None
+              before = s[:market_date - pd.Timedelta(days=7)]
+              if before.empty:
+                  return None
+              close = s.iloc[-1]
+              gain = (close / before.iloc[-1] - 1) * 100
+              name = names.get(code, "")
+              if gain <= min_gain or "ST" in name or "退" in name:
+                  return None
+              if "amount" in df and float(df["amount"].iloc[-1]) < 1e8:
+                  return None
+              day = three(s)
+              w = s.resample("W-FRI").last().dropna()
+              group = (len(w) - 1 - pd.RangeIndex(len(w))) // 2
+              bi = w.groupby(group.values).last().sort_index(ascending=False)
+              m89 = bi.rolling(89).mean().iloc[-1]
+              two = three(bi)
+              if pd.isna(m89) or pd.isna(two[0]) or close <= max(day) or close < m89:
+                  return None
+              top = max(two)
+              if close > top * 1.10:  # 回测中离双周三线超10%明显偏差
+                  return None
+              levels = [("日上线", day[0]), ("日主线", day[1]), ("日下线", day[2]),
+                        ("双周上线", two[0]), ("双周主线", two[1]), ("双周下线", two[2]),
+                        ("MA89", m89)]
+              below = sorted((x for x in levels if x[1] < close), key=lambda x: -x[1])
+              first = below[0]
+              # 第二支撑至少比第一支撑低2%，避免两档挤在一起
+              second = next((x for x in below[1:] if x[1] <= first[1] * 0.98), ("无", None))
+              pos = "线上" if close > top else "线下" if close < min(two) else "线间"
+              return {
+                  "代码": code, "名称": name, "收盘": round(close, 2),
+                  "7天涨幅%": round(gain, 1), "双周位置": pos,
+                  "支撑1": round(float(first[1]), 2), "支撑1来源": first[0],
+                  "距支撑1%": round(float(close / first[1] - 1) * 100, 1),
+                  "支撑2": None if second[1] is None else round(float(second[1]), 2),
+                  "支撑2来源": second[0], "MA89": round(float(m89), 2),
+              }
+
+          rows, ok, failed, stopped = [], 0, 0, False
+          for i, code in enumerate(codes, 1):
+              if time.time() > deadline:
+                  stopped = True
+                  break
+              try:
+                  r = evaluate(code)
+                  ok += 1
+                  if r:
+                      rows.append(r)
+              except Exception:
+                  failed += 1
+              if i % 100 == 0:
+                  print(f"进度 {i}/{len(codes)} 成功{ok} 入选{len(rows)}")
+              time.sleep(0.3)
+          with open(f"part_{shard}.json", "w", encoding="utf-8") as f:
+              json.dump({"date": str(market_date.date()), "ok": ok, "failed": failed,
+                         "stopped": stopped, "rows": rows}, f, ensure_ascii=False)
+          PY
+          python scan.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: part-${{ matrix.shard }}
+          path: part_*.json
+          overwrite: true
+
+  merge:
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: pip install pandas
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: part-*
+          merge-multiple: true
+      - name: 合并
+        run: |
+          cat > merge.py <<'PY'
+          import glob, json
+          import pandas as pd
+
+          parts = [json.load(open(p, encoding="utf-8")) for p in glob.glob("part_*.json")]
+          if not parts or not sum(p["ok"] for p in parts):
+              raise SystemExit("没有任何查询结果")
+          rows = [r for p in parts for r in p["rows"]]
+          order = {"线上": 0, "线间": 1, "线下": 2}
+          rows.sort(key=lambda r: (order[r["双周位置"]], r["距支撑1%"]))
+          bad = len(parts) < 12 or any(p["stopped"] for p in parts)
+          date = max(p["date"] for p in parts)
+          out = [f"【{date}】支撑选股{'(不完整)' if bad else ''}",
+                 f"分片{len(parts)}/12，成功{sum(p['ok'] for p in parts)}，"
+                 f"无效或失败{sum(p['failed'] for p in parts)}，入选{len(rows)}",
+                 "排序: 双周线上优先，距支撑近的在前"]
+          for r in rows[:30]:
+              s2 = "无" if r["支撑2"] is None else f"{r['支撑2']}({r['支撑2来源']})"
+              out.append(f"{r['代码']} {r['名称']} 收{r['收盘']} 7天+{r['7天涨幅%']}% 双周{r['双周位置']}\n"
+                         f"  撑1 {r['支撑1']}({r['支撑1来源']} -{r['距支撑1%']}%) 撑2 {s2}")
+          text = "\n".join(out)
+          print(text)
+          open("report.txt", "w", encoding="utf-8").write(text + "\n")
+          pd.DataFrame(rows).to_csv("support_picks.csv", index=False, encoding="utf-8-sig")
+          PY
+          python merge.py
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Server酱推送
+        env:
+          SENDKEY: ${{ secrets.SENDKEY }}
+        run: |
+          if [ -z "$SENDKEY" ]; then echo "::error::未配置 SENDKEY"; exit 1; fi
+          { echo '```'; cat report.txt; echo '```'; } > desp.md
+          resp=$(curl -sS --fail-with-body --max-time 30 --retry 2 \
+            "https://sctapi.ftqq.com/${SENDKEY}.send" \
+            --data-urlencode "title=$(head -n1 report.txt)" \
+            --data-urlencode "desp@desp.md")
+          echo "$resp"
+          echo "$resp" | jq -e '.code == 0' > /dev/null
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: support-scan-${{ github.run_number }}
+          path: |
+            report.txt
+            support_picks.csv

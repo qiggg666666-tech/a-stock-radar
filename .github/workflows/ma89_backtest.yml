@@ -1,0 +1,165 @@
+name: ma89-backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      sample:
+        description: "随机抽样股票数"
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install "akshare>=1.20.65" pandas
+
+      - name: 回测
+        shell: bash
+        env:
+          SAMPLE: ${{ inputs.sample }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          cat > ma89.py <<'PY'
+          import datetime as dt
+          import os
+          import random
+          import time
+          import warnings
+
+          import akshare as ak
+          import pandas as pd
+
+          warnings.filterwarnings("ignore", category=UserWarning)
+          HOLD = (2, 4, 8)  # 持有周数
+          deadline = time.time() + 70 * 60
+          end = dt.date.today().strftime("%Y%m%d")
+
+          def load(code):
+              symbol = ("sh" if code.startswith("6") else "sz") + code
+              for attempt in range(2):
+                  try:
+                      df = ak.stock_zh_a_hist_sina(
+                          symbol=symbol, period="daily", start_date="20050101",
+                          end_date=end, adjust="qfq")
+                      df.index = pd.to_datetime(df["date"])
+                      return df[["low", "close"]].astype(float).sort_index()
+                  except Exception:
+                      if attempt == 1:
+                          raise
+                      time.sleep(2)
+
+          def samples(df):
+              """每周一个样本；双周K以当周为终点。需约3.5年历史才有 MA89"""
+              x = df.resample("W-FRI").agg({"low": "min", "close": "last"}).dropna()
+              w = x["close"]
+              m89, m13, top = [], [], []
+              for p in (0, 1):
+                  c = w.iloc[p::2]
+                  mid = c.rolling(13).mean()
+                  up = mid.shift(1)
+                  m89.append(c.rolling(89).mean())
+                  top.append(pd.concat([up, mid, 2 * mid - up], axis=1).max(axis=1, skipna=False))
+              d = pd.DataFrame({"c": w, "low": x["low"],
+                                "m89": pd.concat(m89).sort_index(),
+                                "top": pd.concat(top).sort_index()})
+              above = (d["c"] > d["m89"]).astype(int)
+              came = above.shift(1).rolling(8).sum() == 8  # 此前8周都在线上
+              d["touch"] = came & (d["low"] <= d["m89"] * 1.02) & (d["c"] >= d["m89"])
+              d["bounce"] = (d["touch"].shift(1, fill_value=False)
+                             & (d["c"] > d["c"].shift(1)) & (d["c"] >= d["m89"]))
+              d["broke"] = came & (d["c"] < d["m89"])
+              d["rising"] = d["m89"] > d["m89"].shift(2)
+              d["dist"] = (d["c"] / d["m89"] - 1) * 100
+              d["under3"] = d["c"] <= d["top"]
+              for h in HOLD:
+                  d[f"r{h}"] = (w.shift(-h) / w - 1) * 100
+              low = pd.concat([w.shift(-i) for i in range(1, 9)], axis=1).min(axis=1, skipna=False)
+              d["dd"] = ((low / w - 1) * 100).clip(upper=0)
+              return d.dropna(subset=["m89", "top", f"r{HOLD[-1]}"])
+
+          # 清单接口不稳定，直接按代码段随机抽号，查不到的跳过
+          ranges = [(600000, 602000), (603000, 604000), (1, 1000),
+                    (2001, 3000), (300001, 301000), (688001, 688700)]
+          codes = [f"{n:06d}" for a, b in ranges for n in range(a, b)]
+          random.Random(13).shuffle(codes)
+          target = int(os.environ["SAMPLE"])
+
+          frames, failed, streak = [], 0, 0
+          for code in codes:
+              if len(frames) >= target or time.time() > deadline:
+                  break
+              try:
+                  d = samples(load(code))
+                  streak = 0
+                  if len(d):
+                      frames.append(d)
+                      if len(frames) % 50 == 0:
+                          print(f"进度 {len(frames)}/{target}")
+              except Exception as e:
+                  failed, streak = failed + 1, streak + 1
+                  if streak >= 40:
+                      print(f"连续失败40次，停止: {type(e).__name__} {e}")
+                      break
+              time.sleep(0.5)
+          if not frames:
+              raise SystemExit("没有可用数据")
+
+          d = pd.concat(frames)
+          d.index.name = "date"
+          for h in HOLD:  # 超额 = 个股收益 - 同一周全部样本均值
+              d[f"x{h}"] = d[f"r{h}"] - d.groupby(level="date")[f"r{h}"].transform("mean")
+
+          def stat(name, g, excess=True, least=30):
+              out = [f"{name}  样本{len(g)}"]
+              if len(g) < least:
+                  return out + ["  样本太少，不统计"]
+              for h in HOLD:
+                  r = g[f"r{h}"]
+                  text = f"  {h}周: 均值{r.mean():+.1f}% 中位{r.median():+.1f}% 胜率{(r > 0).mean() * 100:.0f}%"
+                  if excess:
+                      text += f" 超额{g[f'x{h}'].mean():+.1f}%"
+                  out.append(text)
+              out.append(f"  8周内平均最大回落{g['dd'].mean():.1f}%")
+              return out
+
+          def report(d, excess=True, least=30):
+              out = stat("【基准】", d, excess, least)
+              for name, flag in (("回踩触及且守住", "touch"), ("次周反弹确认", "bounce"), ("首次跌破", "broke")):
+                  out.append(f"\n== {name} ==")
+                  for label, rising in (("MA89向上", True), ("MA89向下", False)):
+                      out += stat(label, d[d[flag] & (d["rising"] == rising)], excess, least)
+              out.append("\n== C组: 三线下方、MA89上方 ==")
+              for a, b in ((0, 3), (3, 10)):
+                  g = d[d["under3"] & (d["dist"] >= a) & (d["dist"] < b)]
+                  out += stat(f"距MA89 {a}-{b}%", g, excess, least)
+              return out
+
+          out = [f"双周MA89回踩回测：成功{len(frames)}只，无效或失败代码{failed}个",
+                 f"区间 {d.index.min().date()} 至 {d.index.max().date()}"]
+          out += report(d)
+
+          try:
+              df = ak.index_zh_daily_sina(symbol="sh000001")
+              df.index = pd.to_datetime(df["date"])
+              idx = samples(df[["low", "close"]].astype(float).sort_index())
+              last = idx.index.max().date()
+              out += ["\n\n######## 上证指数（样本少且相邻周重叠，仅供参考） ########",
+                      f"截至 {last}"] + report(idx, excess=False, least=5)
+          except Exception as e:
+              out.append(f"上证指数查询失败: {e}")
+          text = "\n".join(out)
+          print(text)
+          with open("report.txt", "w", encoding="utf-8") as f:
+              f.write(text + "\n")
+          PY
+          python ma89.py
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

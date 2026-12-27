@@ -1,0 +1,181 @@
+name: support-backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      sample:
+        description: "随机抽样股票数"
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install "akshare>=1.20.65" pandas
+
+      - name: 回测
+        shell: bash
+        env:
+          SAMPLE: ${{ inputs.sample }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          cat > sb.py <<'PY'
+          import datetime as dt
+          import os
+          import random
+          import time
+          import warnings
+
+          import akshare as ak
+          import numpy as np
+          import pandas as pd
+
+          warnings.filterwarnings("ignore", category=UserWarning)
+          HOLD = (2, 5)  # 持有交易日
+          deadline = time.time() + 70 * 60
+          end = dt.date.today().strftime("%Y%m%d")
+
+          def load(code):
+              symbol = ("sh" if code.startswith("6") else "sz") + code
+              for attempt in range(2):
+                  try:
+                      df = ak.stock_zh_a_hist_sina(
+                          symbol=symbol, period="daily", start_date="20150101",
+                          end_date=end, adjust="qfq")
+                      df.index = pd.to_datetime(df["date"])
+                      return df[["open", "close", "amount"]].astype(float).sort_index()
+                  except Exception:
+                      if attempt == 1:
+                          raise
+                      time.sleep(2)
+
+          def signals(df, limit):
+              """逐日复现 support_scan 的规则，只用当日及以前的数据"""
+              df = df.dropna(subset=["close"])
+              c = df["close"]
+              weeks = c.index.to_period("W-FRI")
+              w = c.groupby(weeks).last()
+
+              def prior(n):  # 本周之前、每隔一周取一根，共 n 根之和
+                  parts = [w.iloc[p::2].shift(1).rolling(n).sum() for p in (0, 1)]
+                  return pd.concat(parts).sort_index().reindex(weeks).to_numpy()
+
+              x = c.to_numpy()
+              mid2 = (x + prior(12)) / 13
+              up2 = prior(13) / 13
+              m89 = (x + prior(88)) / 89
+              mid = c.rolling(13).mean()
+              up = mid.shift(1)
+              lv = np.column_stack([up, mid, 2 * mid - up, up2, mid2, 2 * mid2 - up2, m89])
+              old = c.reindex(c.index - pd.Timedelta(days=7), method="ffill").to_numpy()
+              gain = (x / old - 1) * 100
+
+              below = np.where(lv < x[:, None], lv, -np.inf)
+              s1 = below.max(axis=1)
+              s2 = np.where(below <= (s1 * 0.98)[:, None], below, -np.inf).max(axis=1)
+              top2, bot2 = lv[:, 3:6].max(axis=1), lv[:, 3:6].min(axis=1)
+
+              d = pd.DataFrame(index=c.index)
+              d["liquid"] = df["amount"] >= 1e8
+              d["up5"] = gain > 5
+              d["full"] = (d["liquid"] & d["up5"] & (x > lv[:, :3].max(axis=1))
+                           & (x >= m89) & (x <= top2 * 1.10))
+              d["watch"] = (d["full"] & (x > top2) & (gain <= 10)
+                            & (x / s1 - 1 >= 0.01) & (x / s1 - 1 <= 0.04)
+                            & (1 - s2 / x <= 0.07))
+              d["pos"] = np.where(x > top2, "线上", np.where(x < bot2, "线下", "线间"))
+              buy = df["open"].shift(-1)
+              d["gap"] = (buy / c - 1) >= limit - 0.002  # 次日涨停开盘，买不进
+              for h in HOLD:
+                  d[f"r{h}"] = (c.shift(-h) / buy - 1) * 100   # 次日开盘买
+                  d[f"c{h}"] = (c.shift(-h) / c - 1) * 100     # 信号日收盘价
+              worst = pd.concat([c.shift(-i) for i in range(1, 6)], axis=1).min(axis=1, skipna=False)
+              d["b1"] = worst.to_numpy() < s1
+              d["b2"] = worst.to_numpy() < s2
+              return d[~np.isnan(m89) & ~np.isnan(up2)].dropna(subset=["r5", "c5"])
+
+          # 清单接口不稳定，直接按代码段随机抽号，查不到的跳过
+          ranges = [(600000, 602000), (603000, 604000), (1, 1000),
+                    (2001, 3000), (300001, 301000), (688001, 688700)]
+          codes = [f"{n:06d}" for a, b in ranges for n in range(a, b)]
+          random.Random(1227).shuffle(codes)
+          target = int(os.environ["SAMPLE"])
+
+          frames, failed, streak = [], 0, 0
+          for code in codes:
+              if len(frames) >= target or time.time() > deadline:
+                  break
+              try:
+                  limit = 0.20 if code.startswith(("30", "68")) else 0.10
+                  d = signals(load(code), limit)
+                  streak = 0
+                  if len(d):
+                      for col in ("full", "watch"):
+                          d[f"prev_{col}"] = (d[col].astype(int).shift(1)
+                                              .rolling(5, min_periods=1).max() > 0)
+                      frames.append(d)
+                      if len(frames) % 50 == 0:
+                          print(f"进度 {len(frames)}/{target}")
+              except Exception as e:
+                  failed, streak = failed + 1, streak + 1
+                  if streak >= 40:
+                      print(f"连续失败40次，停止: {type(e).__name__} {e}")
+                      break
+              time.sleep(0.5)
+          if not frames:
+              raise SystemExit("没有可用数据")
+
+          d = pd.concat(frames)
+          d.index.name = "date"
+          for h in HOLD:  # 超额 = 个股收益 - 同一周全部样本均值
+              d[f"x{h}"] = d[f"r{h}"] - d.groupby(level="date")[f"r{h}"].transform("mean")
+
+          d = d[d["liquid"]]
+          for h in HOLD:  # 超额 = 个股 - 同一天全部样本均值
+              for k in "rc":
+                  d[f"x{k}{h}"] = d[f"{k}{h}"] - d.groupby(level="date")[f"{k}{h}"].transform("mean")
+          SPLIT, COST = pd.Timestamp("2023-01-01"), 0.2
+
+          def stat(name, g):
+              g = g[~g["gap"]]
+              out = [f"\n== {name} ==  样本{len(g)}"]
+              for label, part in (("2023前", g[g.index < SPLIT]), ("2023后", g[g.index >= SPLIT])):
+                  if len(part) < 100:
+                      out.append(f"  {label}: 样本{len(part)}，不足100")
+                      continue
+                  out.append(f"  {label} (n={len(part)})")
+                  for h in HOLD:
+                      r = part[f"r{h}"] - COST
+                      out.append(f"   {h}天 次日开盘买: 净均值{r.mean():+.2f}% 中位{r.median():+.2f}% "
+                                 f"胜率{(r > 0).mean() * 100:.0f}% 超额{part[f'xr{h}'].mean():+.2f}%")
+                      out.append(f"   {h}天 收盘价口径: 均值{part[f'c{h}'].mean():+.2f}% 超额{part[f'xc{h}'].mean():+.2f}%")
+                  out.append(f"   5天内收盘破撑1 {part['b1'].mean() * 100:.0f}% 破撑2 {part['b2'].mean() * 100:.0f}%")
+              return out
+
+          def first(col):  # 同一股票前5天没出现过才算新信号
+              return d[d[col] & ~d[f"prev_{col}"]]
+
+          out = [f"支撑选股回测：成功{len(frames)}只，无效或失败代码{failed}个",
+                 f"区间 {d.index.min().date()} 至 {d.index.max().date()}",
+                 f"净收益已扣往返成本{COST}%，涨停开盘买不进的已剔除"]
+          out += stat("基准: 成交额过亿的任意一天", d)
+          out += stat("对照: 只看7天涨超5%", d[d["up5"]])
+          out += stat("完整规则(扫描入选)", first("full"))
+          out += stat("完整规则且双周线上", first("full")[lambda g: g["pos"] == "线上"])
+          out += stat("观察名单(5-10%、撑1距1-4%)", first("watch"))
+          text = "\n".join(out)
+          print(text)
+          with open("report.txt", "w", encoding="utf-8") as f:
+              f.write(text + "\n")
+          PY
+          python sb.py
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

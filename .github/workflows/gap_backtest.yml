@@ -1,0 +1,192 @@
+name: gap-backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      sample:
+        description: "随机抽样股票数"
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - run: pip install "akshare>=1.20.65" pandas
+
+      - name: 回测
+        env:
+          SAMPLE: ${{ inputs.sample }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          cat > gap.py <<'PY'
+          import datetime as dt
+          import os, random, time, warnings
+          import akshare as ak
+          import numpy as np
+          import pandas as pd
+
+          warnings.filterwarnings("ignore", category=UserWarning)
+          HOLD = (2, 5, 20)
+          deadline = time.time() + 80 * 60
+          end = dt.date.today().strftime("%Y%m%d")
+
+          def load(code):
+              symbol = ("sh" if code.startswith("6") else "sz") + code
+              for attempt in range(2):
+                  try:
+                      df = ak.stock_zh_a_hist_sina(
+                          symbol=symbol, period="daily", start_date="20150101",
+                          end_date=end, adjust="qfq")
+                      df.index = pd.to_datetime(df["date"])
+                      return df.sort_index().dropna(subset=["open", "close", "low", "high"])
+                  except Exception:
+                      if attempt:
+                          raise
+                      time.sleep(2)
+
+          def second_support(high, low, close):
+              """与 bottom_three_lines.py 相同：最近一个未被跌破的抬高低点"""
+              base = low[0]
+              peak, pl, pi = high[0], None, 0
+              found = []
+              def ok():
+                  return (pl is not None and (peak / base - 1) * 100 >= 8
+                          and (1 - pl / peak) * 100 >= 2 and (pl / base - 1) * 100 >= 3)
+              for i in range(1, len(low)):
+                  if high[i] > peak:
+                      if ok():
+                          found.append((pl, pi))
+                      peak, pl = high[i], None
+                  elif pl is None or low[i] < pl:
+                      pl, pi = low[i], i
+              if ok() and close[-1] >= pl * 1.02:
+                  found.append((pl, pi))
+              for price, i in reversed(found):
+                  if min(low[i + 1:], default=price) >= price:
+                      return price
+              return None
+
+          def signals(df, limit):
+              """逐日只用当日及以前的数据"""
+              n = len(df)
+              o, h, l, c = (df[k].to_numpy(float) for k in ("open", "high", "low", "close"))
+              liquid = (df["amount"] >= 1e8).to_numpy()
+              starts = df.index.searchsorted(df.index - pd.Timedelta(days=672), side="right")
+              sig = np.zeros(n, bool)
+              sup_a, gap_a = np.full(n, np.nan), np.full(n, np.nan)
+              for t in range(249, n):
+                  if not liquid[t]:
+                      continue
+                  a = max(t - 69, starts[t])
+                  pos = a + int(l[a:t + 1].argmin())
+                  # 大底必须首次出现在最近70根内（日周同底）
+                  if a > starts[t] and l[starts[t]:a].min() <= l[pos]:
+                      continue
+                  s = second_support(h[pos:t + 1], l[pos:t + 1], c[pos:t + 1])
+                  if s is None or not 0 <= c[t] / s - 1 <= 0.05:
+                      continue
+                  sig[t], sup_a[t], gap_a[t] = True, s, (s / l[pos] - 1) * 100
+
+              d = pd.DataFrame(index=df.index)
+              d["liquid"], d["sig"], d["gap"] = liquid, sig, gap_a
+              d["first"] = d["sig"] & ~(d["sig"].astype(int).shift(1)
+                                        .rolling(5, min_periods=1).max() > 0)
+              close = df["close"]
+              buy = df["open"].shift(-1)
+              d["nobuy"] = (buy / close - 1) >= limit - 0.002
+              for k in HOLD:
+                  d[f"r{k}"] = (close.shift(-k) / buy - 1) * 100
+                  worst = pd.concat([close.shift(-i) for i in range(1, k + 1)],
+                                    axis=1).min(axis=1, skipna=False)
+                  d[f"b{k}"] = (worst.to_numpy() < sup_a).astype(float)
+              return d.iloc[249:].dropna(subset=[f"r{HOLD[-1]}"])
+
+          ranges = [(600000, 602000), (603000, 604000), (1, 1000),
+                    (2001, 3000), (300001, 301000), (688001, 688700)]
+          codes = [f"{x:06d}" for a, b in ranges for x in range(a, b)]
+          random.Random(1228).shuffle(codes)
+          target = int(os.environ["SAMPLE"])
+          frames, failed, streak = [], 0, 0
+          for code in codes:
+              if len(frames) >= target or time.time() > deadline:
+                  break
+              try:
+                  limit = 0.20 if code.startswith(("30", "68")) else 0.10
+                  d = signals(load(code), limit)
+                  streak = 0
+                  if len(d):
+                      frames.append(d)
+                      if len(frames) % 50 == 0:
+                          print(f"进度 {len(frames)}/{target}")
+              except Exception as e:
+                  failed, streak = failed + 1, streak + 1
+                  if streak >= 40:
+                      print(f"连续失败40次，停止: {type(e).__name__} {e}")
+                      break
+              time.sleep(0.3)
+          if not frames:
+              raise SystemExit("没有可用数据")
+
+          d = pd.concat(frames)
+          d.index.name = "date"
+          d = d[d["liquid"]]
+          for k in HOLD:  # 超额 = 个股 - 同一天全部样本均值
+              d[f"x{k}"] = d[f"r{k}"] - d.groupby(level="date")[f"r{k}"].transform("mean")
+          SPLIT, COST = pd.Timestamp("2023-01-01"), 0.2
+          periods = (("2023前", d.index < SPLIT), ("2023后", d.index >= SPLIT))
+
+          out = [f"二撑差距回测：成功{len(frames)}只，无效或失败代码{failed}个",
+                 f"区间 {d.index.min().date()} 至 {d.index.max().date()}",
+                 f"信号: 日周同底、现价高于二撑0-5%；次日开盘买，扣成本{COST}%"]
+          events = d[d["first"] & ~d["nobuy"]]
+          groups = [("差距3-5%", events["gap"] < 5),
+                    ("差距5-10%", (events["gap"] >= 5) & (events["gap"] < 10)),
+                    ("差距10%以上", events["gap"] >= 10)]
+          excess = {}
+          for label, mask in periods:
+              base = d[mask & ~d["nobuy"]]
+              out.append(f"\n######## {label} ########")
+              rows = [("任意一天(基准)", base)]
+              when = events.index < SPLIT if label == "2023前" else events.index >= SPLIT
+              rows += [(name, events[m & when]) for name, m in groups]
+              for name, g in rows:
+                  out.append(f"\n{name}  样本{len(g)}")
+                  if len(g) < 100:
+                      out.append("  样本不足100，不统计")
+                      continue
+                  for k in HOLD:
+                      r = g[f"r{k}"] - COST
+                      text = (f"  {k}天: 净均{r.mean():+.2f}% 超额{g[f'x{k}'].mean():+.2f}% "
+                              f"中位{r.median():+.2f}% 胜率{(r > 0).mean() * 100:.0f}%")
+                      if "基准" not in name:
+                          text += f" 破二撑{g[f'b{k}'].mean() * 100:.0f}%"
+                          excess[(label, name, k)] = g[f"x{k}"].mean()
+                      out.append(text)
+
+          out.append("\n判定标准: 3-5%组两个时期的超额都比另两组高0.5%以上")
+          verdicts = []
+          for k in (5, 20):
+              need = [(p, n) for p in ("2023前", "2023后") for n, _ in groups]
+              if not all((p, n, k) in excess for p, n in need):
+                  out.append(f"{k}天: 样本不足，无法判定")
+                  verdicts.append(False)
+                  continue
+              ok = all(excess[(p, "差距3-5%", k)] - excess[(p, n, k)] >= 0.5
+                       for p in ("2023前", "2023后") for n in ("差距5-10%", "差距10%以上"))
+              verdicts.append(ok)
+              out.append(f"{k}天: {'通过' if ok else '不通过'}")
+          out.append(f"总判定(5天和20天都过): {'通过' if all(verdicts) else '不通过'}")
+          text = "\n".join(out)
+          print(text)
+          open("report.txt", "w", encoding="utf-8").write(text + "\n")
+          PY
+          python gap.py
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
